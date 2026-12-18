@@ -645,5 +645,191 @@ batch of new prompts is processed in the same step. The averages hide this; pool
 
 ---
 
+## 16. Friday: past 1,000 users on a bigger GPU
+
+**The task:** push one server past 1,000 users at once, and watch the KV cache, the
+waiting queue and preemptions. On the RTX PRO 4500, memory ran out at about 118
+requests. A bigger card should hold several hundred, so we push until it runs out again.
+
+### Which GPU, and why not an H100
+
+There was no H100 in EU-RO-1, the only region where the network volume (with the
+model) can attach.
+
+![GPUs available in EU-RO-1](img/week-05/fri/01-runpod-available-gpus.png)
+
+| | RTX PRO 6000 | A100 PCIe | B200 |
+|---|---|---|---|
+| Price | $2.69/hr | $2.09/hr | $8.99/hr |
+| GPU memory | 96 GB | 80 GB | 180 GB |
+| Memory speed (spec sheets, to verify) | about 1.8 TB/s | about 1.9 TB/s | about 8 TB/s |
+| vLLM's default cap on running requests | 1,024 | **256** | 1,024 |
+
+**Chosen: the RTX PRO 6000.** It has the most memory of the affordable cards, and it's
+the same Blackwell family as the RTX PRO 4500, so the same vLLM install and CUDA setup work.
+
+**The A100 trap, found in vLLM's code.** vLLM 0.35 picks a default for
+`max_num_seqs`, the most requests it will run at once, from the GPU
+(`vllm/engine/arg_utils.py`, around line 3049):
+
+```
+memory ≥ 70 GiB and "a100" not in the GPU name  →  1,024
+everything else (including our RTX PRO 4500)     →    256
+```
+
+So an A100 would quietly stop at 256 running requests, and a "1,000 users" test would
+mostly measure a queue. It's fixable with `--max-num-seqs`, but you'd have to know.
+**Lesson: when a server stops scaling, check its limits before blaming the GPU.**
+
+### The pod
+
+| | Value |
+|---|---|
+| GPU | NVIDIA RTX PRO 6000 Blackwell, 97,887 MiB (about 95.6 GiB), 600 W limit |
+| Driver / CUDA | 595.112.07 / 13.2 (same as the RTX PRO 4500 pods) |
+| CPUs for the pod | about 27 (cgroup limit), enough for AIPerf's 1,000+ connections |
+| Software | vLLM 0.35.0 (launch script unchanged: 90% memory, 8,192 context), AIPerf 0.15.0 |
+
+### The test
+
+The same as Thursday, so the two GPUs compare directly: AIPerf, 547-token prompts,
+exactly 256-token answers, every prompt unique, 2 minutes per step, at
+**1, 128, 256, 512, 1,024 and 1,536 users**. vLLM's own metrics (KV cache use, running,
+waiting, preemptions) are recorded for every step.
+
+### Predictions, written before the sweep
+
+Use the same steps as section 4, with this card's numbers:
+
+```
+1. One user:      16.1 GB of weights ÷ memory speed  →  time per token  →  tokens/s
+2. KV cache:      0.90 × 95.6 GiB − 15 GiB weights − about 4 GiB working memory
+                  →  ÷ 128 KiB per token  →  tokens
+3. Whole requests that fit:   KV tokens ÷ 802
+4. Most output:   where does it level off, and why?
+```
+
+| Question | Your prediction | Measured |
+|---|---|---|
+| Tokens/s for one user | 16.1 / 1.8 TB/s | **90.5** (11.1 ms per token) |
+| KV cache size (tokens) |(0.90 * 95.6GB + 15 - 4 gb) / 128 KB (Sie of one token)   | **553,472** (from vLLM's log) |
+| Whole requests that fit at once |total size of KV Cache / 802 (Size of seq in token (limit)) | **about 690** (553,472 ÷ 802) |
+| Users at which preemptions start | | **between 512 and 1,024** |
+| Most output tokens/s | | **4,834** (at 256 users) |
+| What happens at 1,024 and 1,536 users | | **1,000 preemptions, output falls 19%** |
+
+**Checking the predictions:**
+
+- **One user:** 16.1 GB ÷ 1.8 TB/s = 8.9 ms per token, so **at most about 112 tokens/s**.
+  Measured 90.5, which is **81% of the limit** (the RTX PRO 4500 reached 94%). In other
+  words, the card really moves about 1.46 TB/s when reading the weights for one user.
+- **KV cache:** the weights must be **subtracted**, not added:
+  0.90 × 95.6 − 15 − 4 ≈ 67 GiB, and 67 GiB ÷ 128 KiB ≈ **549,000 tokens**. vLLM's log
+  said 553,472 (its working memory was 1.8 GiB, less than the 4 we guessed).
+  **Within 1%.**
+- **Whole requests:** 553,472 ÷ 802 ≈ **690**. Correct method.
+
+Predictions for the last three rows were skipped to save pod time. My own estimate,
+written before the results, used the formula below with N ≈ 690: **about 5,900 tokens/s**.
+
+**What to watch for:** vLLM will start up to 1,024 requests, probably more than fit in
+memory once their answers grow. When memory runs out, it has to preempt (push some back
+and redo them later), as in Tuesday's overload but at a much bigger scale.
+
+### Measured before the sweep
+
+| | RTX PRO 4500 | RTX PRO 6000 | Ratio |
+|---|---|---|---|
+| One user | 52 tokens/s | 90.5 tokens/s | 1.7× |
+| KV cache | 95,232 tokens | 553,472 tokens | 5.8× |
+| Whole requests that fit (÷ 802) | about 118 | about 690 | 5.8× |
+| Prompt processing (one 5,650-token prompt) | 8,160 tokens/s | 22,600 tokens/s | 2.8× |
+| Running-request cap (`max_num_seqs`) | 256 | 1,024 | |
+| Most prompt tokens per step (`max_num_batched_tokens`) | 2,048 | 8,192 | |
+
+### Results (AIPerf 0.15.0, 2 minutes per step, 17 minutes in all)
+
+![Two GPUs, same test](img/week-05/fri/02-two-gpus-concurrency.png)
+
+| Users | Requests/s | Output tokens/s | Each user sees | TTFT p50 | TTFT p99 | ITL p50 | Running (avg / max) | Waiting (avg / max) | KV used (avg / max) | Preemptions |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0.35 | 89 | 90 tokens/s | 29 ms | 36 ms | 11.1 ms | 1 / 1 | 0 / 0 | 0% | 0 |
+| 128 | 15.75 | 4,032 | 36 | 0.94 s | 2.6 s | 27.7 ms | 113 / 128 | 1 / 68 | 14% / 19% | 0 |
+| 256 | 18.88 | **4,834** | 21 | 1.05 s | 5.5 s | 48.1 ms | 227 / 256 | 4 / 201 | 29% / 38% | 0 |
+| 512 | 18.80 | 4,813 | 10 | 1.3 s | 11.9 s | 103 ms | 455 / 512 | 21 / 451 | 58% / 76% | 0 |
+| 1,024 | 15.24 | 3,901 | 6 | **13.9 s** | 54 s | 176 ms | 657 / **905** | 274 / 924 | 82% / **100%** | **501** |
+| 1,536 | 15.80 | 4,045 | 6 | **55 s** | 71 s | 181 ms | 666 / 905 | 678 / 1,400 | 84% / 100% | **499** |
+
+All 12,360 requests succeeded, 0 errors, 0 prefix cache hits.
+
+### What it says
+
+**1. The knee is about 256 users, and memory is *not* what causes it.** From 256 to 512
+users, output stayed flat (4,834 → 4,813) while the KV cache was only 58% full. So
+something other than memory ran out first. That's the big difference from the RTX PRO
+4500, where memory ran out at about 118 requests.
+
+**2. What ran out: arithmetic.** Count every token the GPU handled, prompt and answer:
+
+```
+256 users: 18.88 requests/s × 803 tokens ≈ 15,160 tokens/s
+512 users: 18.80 requests/s × 803 tokens ≈ 15,090 tokens/s   (the same)
+pure prompt processing, measured alone:     22,600 tokens/s
+```
+
+Every token, prompt or answer, needs about the same arithmetic (2 operations per weight,
+section 4.4). With hundreds of passengers on board, a decode step is no longer just
+"read the weights once". It's hundreds of tokens' worth of multiplications, plus reading
+every passenger's luggage. The GPU's arithmetic units are now the bottleneck, and adding
+users can't raise output. Reaching about two-thirds of the prompt-only speed is
+reasonable for decode, which is less efficient (small chunks, attention over the KV cache).
+
+**Why my 5,900 prediction was 22% too high:** the formula in this guide only counts
+memory reads (weights + luggage). That was right for the RTX PRO 4500, where memory filled
+up first. On a card with 5.8× more memory but only 2.8× more arithmetic, the
+arithmetic limit arrives first. **Every model in this guide has a "valid while" condition.**
+
+**3. Past 512 users, memory runs out and output *falls*.** vLLM started up to 905
+requests (not 1,024: at 905 the KV cache was 100% full). As answers grew, it had to push
+1,000 requests back and redo their prompts later. Redoing prompts costs arithmetic,
+which was already the bottleneck, so output **fell 19%** (4,834 → 3,901). The same thing
+happened at 1,536 users. Extra users just wait in the queue: TTFT goes from 1.3 s to 14 s
+to 55 s.
+
+**4. Long token pauses are set by one vLLM setting.** The slowest 1% of token gaps:
+
+| | Biggest prompt chunk per step | ÷ prompt speed | Measured slowest 1% |
+|---|---|---|---|
+| RTX PRO 4500 | 2,048 tokens | ≈ 250 ms | 239–263 ms |
+| RTX PRO 6000 | 8,192 tokens | ≈ 360 ms | 315–496 ms |
+
+When a step is filled with new prompts (up to `max_num_batched_tokens`), every user
+already on board waits for it. vLLM picks a 4× bigger limit on big cards, so the bigger
+GPU has **longer** worst-case pauses even though it's faster. Lowering the limit would
+shorten the pauses but lower total output: one more trade-off to tune.
+
+**5. One user is faster, but not as much faster as memory speed suggests.** 90.5 tokens/s
+is 81% of the spec-sheet limit, vs 94% on the RTX PRO 4500. Per-step overheads
+(scheduling, kernel launches) are a fixed few ms. They matter more when a step is
+shorter (11 ms vs 19 ms).
+
+### The two GPUs, side by side
+
+| | RTX PRO 4500 | RTX PRO 6000 | |
+|---|---|---|---|
+| Price | $0.72/hr | $2.69/hr | 3.7× |
+| Most output | 1,736 tokens/s | 4,834 tokens/s | 2.8× |
+| Output tokens per dollar | about 8.7 million | about 6.5 million | 0.75× |
+| What runs out first | KV memory (about 118 requests) | arithmetic (about 256 users) | |
+| Good number of users | 32–64 | about 128–256 | |
+
+Output per dollar: 1,736 × 3,600 ÷ 0.72 ≈ 8.7 million tokens per dollar on the RTX PRO
+4500; 4,834 × 3,600 ÷ 2.69 ≈ 6.5 million on the RTX PRO 6000. **The smaller card is about
+25% cheaper per token**, while the bigger one serves about 4× more users per server and
+gives each user faster tokens. Which is "better" depends on whether you're paying per
+token or per user waiting.
+
+---
+
 **Files.** Results: `lab/results/week-05/` (not in git; also on the pod's network volume
-in `/workspace/results/`). Charts and screenshots: `img/week-05/tue/`.
+in `/workspace/results/`). Charts and screenshots: `img/week-05/tue/` and `img/week-05/fri/`.
