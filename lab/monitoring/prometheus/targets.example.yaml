@@ -1,0 +1,4 @@
+# Copy to targets.yaml and put in your pod ID (from the RunPod pod page).
+# targets.yaml is gitignored: vLLM's /metrics needs no API key, so keep the URL private.
+- targets:
+    - "<your-pod-id>-8000.proxy.runpod.net"

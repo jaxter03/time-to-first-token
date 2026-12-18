@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 5s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: vllm
+    scheme: https # RunPod's port proxy is HTTPS
+    metrics_path: /metrics
+    # The pod URL lives in targets.yaml (not committed). Edits are picked up
+    # without a restart, so a new pod only needs a new line there.
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets.yaml
+        refresh_interval: 30s
